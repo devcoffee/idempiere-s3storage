@@ -2,7 +2,7 @@
 <feature
       id="org.idempiere.s3storage.server.feature"
       label="org.idempiere.s3storage.server.feature"
-      version="1.0.0.qualifier"
+      version="14.0.0.qualifier"
       provider-name="devCoffee Soluções em Tecnlogia">
 
    <description url="http://www.example.com/description">
