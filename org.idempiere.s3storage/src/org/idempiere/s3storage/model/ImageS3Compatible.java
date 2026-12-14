@@ -87,12 +87,8 @@ public class ImageS3Compatible implements IImageStore {
 			if (log.isLoggable(Level.FINE)) log.fine("filePath: " + filePath);
 			if(filePath!=null){
 				filePath = filePath.replaceFirst(IMAGE_FOLDER_PLACEHOLDER, imagePathRoot.replaceAll("\\\\","\\\\\\\\"));
-				S3Client s3Client = S3Util.createS3Client(prov);
-				if (S3Util.exists(s3Client, bucketStr, filePath)) {
-					byte[] dataEntry = S3Util.getObject(s3Client, bucketStr, filePath);
-					// Return the object if Found
-					return dataEntry;
-				}
+				// single GET: returns null when the object does not exist (no HEAD round trip)
+				return S3Util.getObject(S3Util.getS3Client(prov), bucketStr, filePath);
 			}
 		} catch (SAXException sxe) {
 			// Error generated during parsing)
@@ -146,7 +142,7 @@ public class ImageS3Compatible implements IImageStore {
 
 			StringBuilder msgfile = new StringBuilder().append(imagePathRoot)
 					.append(image.getImageStoragePath()).append(image.get_ID());
-			S3Client s3Client = S3Util.createS3Client(prov);
+			S3Client s3Client = S3Util.getS3Client(prov);
 			if (!S3Util.putObjectFomBytes(s3Client, bucketStr, msgfile.toString(), inflatedData)) {
 				log.log(Level.SEVERE, "Error on save object | " + msgfile.toString());
 				throw new AdempiereException("Error saving S3 object: " + image.getName());
@@ -202,7 +198,7 @@ public class ImageS3Compatible implements IImageStore {
 				.append(image.getImageStoragePath()).append(image.getAD_Image_ID());
 		
 		try {
-			S3Client s3Client = S3Util.createS3Client(prov);
+			S3Client s3Client = S3Util.getS3Client(prov);
 			if (S3Util.deleteObject(s3Client, bucketStr, msgfile.toString())) {
 				return true;
 			} else {

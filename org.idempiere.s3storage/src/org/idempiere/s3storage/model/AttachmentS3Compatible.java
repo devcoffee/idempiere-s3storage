@@ -33,6 +33,7 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 
 import org.adempiere.exceptions.AdempiereException;
+import org.compiere.model.IAttachmentLazyDataSource;
 import org.compiere.model.IAttachmentStore;
 import org.compiere.model.MAttachment;
 import org.compiere.model.MAttachmentEntry;
@@ -50,8 +51,6 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
 
-import software.amazon.awssdk.services.s3.S3Client;
-
 public class AttachmentS3Compatible implements IAttachmentStore {
 
 	private static final CLogger log = CLogger.getCLogger(AttachmentS3Compatible.class);
@@ -59,47 +58,41 @@ public class AttachmentS3Compatible implements IAttachmentStore {
 	@Override
 	public boolean loadLOBData(MAttachment attach, MStorageProvider prov) {
 		String attachmentPathRoot = getAttachmentPathRoot(prov);
-		
-
-		if (Util.isEmpty(attachmentPathRoot)) {
-			log.severe("no attachmentPath defined");
-			return false;
-		}
 		// Reset
 		attach.m_items = new ArrayList<MAttachmentEntry>();
 		byte[] data = null;
 		if (! MAttachment.LIST_IN_ATTACHMENT_FILE.equals(attach.getTitle())) {
 			data = attach.getBinaryData();
-	        if (data == null || data.length == 0)
-	        	return true;
+			if (data == null || data.length == 0)
+				return true;
 		}
-		return loadEntries(attach, data, attachmentPathRoot,prov);
+		return loadEntries(attach, data, attachmentPathRoot, prov);
 	}
-	
-    private boolean loadEntries(MAttachment attach, byte[] data, String attachmentPathRoot, MStorageProvider prov) {
-    	String bucketStr = prov.get_ValueAsString("S3Bucket");
-    	if (MAttachment.LIST_IN_ATTACHMENT_FILE.equals(attach.getTitle())) {
-    		for (MAttachmentFile attachFile : attach.getAttachmentFiles()) {
-				String filePath = attachFile.getFilePath();
-				filePath = filePath.replaceFirst(attach.ATTACHMENT_FOLDER_PLACEHOLDER, attachmentPathRoot.replaceAll("\\\\","\\\\\\\\"));
-				
-				S3Client s3Client = S3Util.createS3Client(prov);
-				if (S3Util.exists(s3Client, bucketStr, filePath)) {
-					byte[] dataEntry = S3Util.getObject(s3Client, bucketStr, filePath);
-					MAttachmentEntry entry = new MAttachmentEntry(attachFile.getFileName(), dataEntry, attach.m_items.size() + 1);
-					entry.setSHA256Sum(attachFile.getSHA256Checksum());
-					attach.m_items.add(entry);
-				} else {
-					MAttachmentEntry entry = new MAttachmentEntry("~" + attachFile.getFileName()  + "~", "".getBytes(), attach.m_items.size() + 1);
-					attach.m_items.add(entry);
+
+	/**
+	 * Load the entries without downloading the content: each entry gets a lazy data source
+	 * that downloads the object from the bucket only when the content is requested.
+	 */
+	private boolean loadEntries(MAttachment attach, byte[] data, String attachmentPathRoot, MStorageProvider prov) {
+		if (MAttachment.LIST_IN_ATTACHMENT_FILE.equals(attach.getTitle())) {
+			for (MAttachmentFile attachFile : attach.getAttachmentFiles()) {
+				String key = toKey(attach, attachmentPathRoot, attachFile.getFilePath());
+				if (Util.isEmpty(key)) {
+					log.severe("no file path for " + attachFile);
+					attach.m_items.add(new MAttachmentEntry("~" + attachFile.getFileName() + "~", "".getBytes(), attach.m_items.size() + 1));
+					continue;
 				}
-    		}
-    	} else {
-			// Get the files record
+				long size = attachFile.getFileSize() != null ? attachFile.getFileSize().longValue() : -1;
+				IAttachmentLazyDataSource ds = new S3AttachmentLazyDataSource(prov, key, size);
+				MAttachmentEntry entry = new MAttachmentEntry(attachFile.getFileName(), attach.m_items.size() + 1, ds);
+				entry.setSHA256Sum(attachFile.getSHA256Checksum());
+				attach.m_items.add(entry);
+			}
+		} else {
 			NodeList entries = getEntriesFromXML(data);
 			if (entries == null)
 				return true;
-			
+
 			for (int i = 0; i < entries.getLength(); i++) {
 				final Node entryNode = entries.item(i);
 				final NamedNodeMap attributes = entryNode.getAttributes();
@@ -110,24 +103,11 @@ public class AttachmentS3Compatible implements IAttachmentStore {
 					attach.m_items = null;
 					return false;
 				}
-	
-				//Fix the placeholder of path
-				String filePath = fileNode.getNodeValue();
-				filePath = filePath.replaceFirst(attach.ATTACHMENT_FOLDER_PLACEHOLDER, attachmentPathRoot.replaceAll("\\\\","\\\\\\\\"));
-				
-				S3Client s3Client = S3Util.createS3Client(prov);
-				if (S3Util.exists(s3Client, bucketStr, filePath)) {
-					byte[] dataEntry = S3Util.getObject(s3Client, bucketStr, filePath);
-					MAttachmentEntry entry = new MAttachmentEntry(nameNode.getNodeValue(), dataEntry, attach.m_items.size() + 1);
-					attach.m_items.add(entry);
-				} else {
-					MAttachmentEntry entry = new MAttachmentEntry("~" + nameNode.getNodeValue()  + "~", "".getBytes(), attach.m_items.size() + 1);
-					attach.m_items.add(entry);
-				}
+				String key = toKey(attach, attachmentPathRoot, fileNode.getNodeValue());
+				IAttachmentLazyDataSource ds = new S3AttachmentLazyDataSource(prov, key, -1);
+				attach.m_items.add(new MAttachmentEntry(nameNode.getNodeValue(), attach.m_items.size() + 1, ds));
 			}
-			return true;
 		}
-
 		return true;
 	}
 
@@ -135,224 +115,263 @@ public class AttachmentS3Compatible implements IAttachmentStore {
 	public boolean save(MAttachment attach, MStorageProvider prov) {
 		return save(attach, prov, true);
 	}
-	
-	@Override
-	public boolean save(MAttachment attach, MStorageProvider prov,boolean beforeSave) {
-		String attachmentPathRoot = getAttachmentPathRoot(prov);
-		String bucketStr = prov.get_ValueAsString("S3Bucket");
 
-		if (Util.isEmpty(attachmentPathRoot)) {
-			log.severe("no attachmentPath defined");
-			return false;
-		}
+	@Override
+	public boolean save(MAttachment attach, MStorageProvider prov, boolean beforeSave) {
+		String attachmentPathRoot = getAttachmentPathRoot(prov);
 
 		if (attach.m_items == null || attach.m_items.size() == 0) {
 			attach.setBinaryData(null);
 			return true;
 		}
-		
+
+		boolean listInAttachmentFile = MSysConfig.getBooleanValue(MSysConfig.ATTACHMENT_SAVE_LIST_IN_AD_ATTACHMENTFILE, true, Env.getAD_Client_ID(Env.getCtx()));
 		if (beforeSave) {
-			if (MSysConfig.getBooleanValue(MSysConfig.ATTACHMENT_SAVE_LIST_IN_AD_ATTACHMENTFILE, true, Env.getAD_Client_ID(Env.getCtx()))) {
+			if (listInAttachmentFile) {
 				attach.setBinaryData(null);
 				attach.setTitle(MAttachment.LIST_IN_ATTACHMENT_FILE);
-			} else {
-
-				NodeList xmlEntries = null;
-		
-				final DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-				try {
-					final DocumentBuilder builder = factory.newDocumentBuilder();
-					final Document document = builder.newDocument();
-					final Element root = document.createElement("attachments");
-					document.appendChild(root);
-					document.setXmlStandalone(true);
-					// create xml entries
-					for (int i = 0; i < attach.m_items.size(); i++) {
-						if (log.isLoggable(Level.FINE)) log.fine(attach.m_items.get(i).toString());
-						File entryFile = attach.m_items.get(i).getFile();
-						if (entryFile == null) {
-							String itemName = attach.m_items.get(i).getName();
-							if (itemName.startsWith("~") && itemName.endsWith("~")) {
-								itemName = itemName.substring(1, itemName.length()-1);
-								if (xmlEntries != null) {
-									for (int x = 0; x < xmlEntries.getLength(); x++) {
-										final Node entryNode = xmlEntries.item(x);
-										final NamedNodeMap attributes = entryNode.getAttributes();
-										final Node fileNode = attributes.getNamedItem("file");
-										final Node nameNode = attributes.getNamedItem("name");
-										if (itemName.equals(nameNode.getNodeValue())) {
-											// file was not found but we preserve the old location just in case is temporary
-											final Element entry = document.createElement("entry");
-											entry.setAttribute("name", itemName);
-											entry.setAttribute("file", fileNode.getNodeValue());
-											root.appendChild(entry);
-											break;
-										}
-									}
-								}
-								continue;
-							} else
-								throw new AdempiereException("Attachment file not found: " + itemName);
-						}
-						final String path = entryFile.getAbsolutePath();
-						// if local file - copy to central attachment folder
-						if (log.isLoggable(Level.FINE))
-							log.fine(path + " - " + attachmentPathRoot);
-						if (!Util.isEmpty(path)) {
-							if (log.isLoggable(Level.FINE))
-								log.fine("move file to S3 compatible Storage: " + path);
-							
-		
-							// Define the full path of file
-							StringBuilder msgfile = new StringBuilder().append(attachmentPathRoot)
-									.append(getAttachmentPathSnippet(attach)).append(entryFile.getName());
-								S3Client s3Client = S3Util.createS3Client(prov);
-								if (S3Util.putObject(s3Client, bucketStr, msgfile.toString(), entryFile)) {
-									final Element entry = document.createElement("entry");
-									entry.setAttribute("name", attach.getEntryName(i));
-									String filePathToStore = msgfile.toString();
-									filePathToStore = filePathToStore.replaceFirst(
-											attachmentPathRoot.replaceAll("\\\\", "\\\\\\\\"),
-											attach.ATTACHMENT_FOLDER_PLACEHOLDER);
-									log.fine(filePathToStore);
-									entry.setAttribute("file", filePathToStore);
-									root.appendChild(entry);
-								} else {
-									throw new AdempiereException("Error saving S3 object: " + entryFile.getName());
-								}
-						}
-					}
-		
-					final Source source = new DOMSource(document);
-					final ByteArrayOutputStream bos = new ByteArrayOutputStream();
-					final Result result = new StreamResult(bos);
-					final Transformer xformer = TransformerFactory.newInstance().newTransformer();
-					xformer.transform(source, result);
-					final byte[] xmlData = bos.toByteArray();
-					if (log.isLoggable(Level.FINE)) log.fine(bos.toString());
-					attach.setBinaryData(xmlData);
-					attach.setTitle(MAttachment.XML);
-					return true;
-				} catch (Exception e) {
-					log.log(Level.SEVERE, "saveLOBData", e);
-				}
-				attach.setBinaryData(null);
-				return false;
+				return true;
 			}
-		} else {
-			if (MSysConfig.getBooleanValue(MSysConfig.ATTACHMENT_SAVE_LIST_IN_AD_ATTACHMENTFILE, true, Env.getAD_Client_ID(Env.getCtx()))) {
-				for (int i = 0; i < attach.m_items.size(); i++) {
-					MAttachmentEntry entry = attach.m_items.get(i);
-					String itemName = entry.getName();
-					if (itemName.startsWith("~") && itemName.endsWith("~"))
-						itemName = itemName.substring(1, itemName.length()-1);
-					File entryFile = entry.getFile();
-					if (entryFile == null) {
-						log.warning("Attachment file not found: " + itemName);
-						continue;
-					}
-					String filePathToStore  = copyToRemoteStorage(attach, attachmentPathRoot, entryFile,prov,bucketStr);
-	                if (log.isLoggable(Level.FINE))
-					    log.fine(filePathToStore);
-					if (log.isLoggable(Level.FINE)) log.fine(entry.toString());
-					MAttachmentFile af = MAttachmentFile.get(attach, itemName);
-					af.setFilePath(filePathToStore);
-					af.setFileSize(BigDecimal.valueOf(entry.getSize()));
-					af.setSeqNo(i+1);
-					af.setSHA256Checksum(entry.getSHA256Sum());
-					af.setMIMEType(entry.getContentType());
-					af.saveEx(attach.get_TrxName());
-
+			return saveAsXML(attach, prov, attachmentPathRoot);
+		} else if (listInAttachmentFile) {
+			for (int i = 0; i < attach.m_items.size(); i++) {
+				MAttachmentEntry entry = attach.m_items.get(i);
+				String itemName = entry.getName();
+				if (itemName.startsWith("~") && itemName.endsWith("~")) {
+					// file not found in the bucket, keep the existing AD_AttachmentFile record as is
+					continue;
 				}
-				for (MAttachmentFile oldAF : attach.getAttachmentFiles()) {
-					boolean found = false;
-					for (MAttachmentEntry entry : attach.m_items) {
-						String entryName = entry.getName();
-						if (entryName != null && entryName.startsWith("~") && entryName.endsWith("~"))
-							entryName = entryName.substring(1, entryName.length() - 1);
-						if (oldAF.getFileName() != null && oldAF.getFileName().equals(entryName)) {							
-							found = true;
-							break;
-						}
-					}
-					if (!found) {
-						if (log.isLoggable(Level.FINE)) log.fine("delete old attachment file " + oldAF);
-						oldAF.deleteEx(true, attach.get_TrxName());
-					}
+				String key = storeEntry(attach, prov, attachmentPathRoot, entry, itemName);
+				if (key == null) {
+					log.warning("Attachment file not found: " + itemName);
+					continue;
 				}
-				attach.setBinaryData(null);
-				attach.setTitle(MAttachment.LIST_IN_ATTACHMENT_FILE);
+				String filePathToStore = toPathToStore(attach, attachmentPathRoot, key);
+				if (log.isLoggable(Level.FINE)) log.fine(filePathToStore);
+				MAttachmentFile af = MAttachmentFile.get(attach, itemName);
+				af.setFilePath(filePathToStore);
+				af.setFileSize(BigDecimal.valueOf(entry.getSize()));
+				af.setSeqNo(i+1);
+				af.setSHA256Checksum(entry.getSHA256Sum());
+				af.setMIMEType(entry.getContentType());
+				af.saveEx(attach.get_TrxName());
 			}
+			for (MAttachmentFile oldAF : attach.getAttachmentFiles()) {
+				boolean found = false;
+				for (MAttachmentEntry entry : attach.m_items) {
+					String entryName = entry.getName();
+					if (entryName != null && entryName.startsWith("~") && entryName.endsWith("~"))
+						entryName = entryName.substring(1, entryName.length() - 1);
+					if (oldAF.getFileName() != null && oldAF.getFileName().equals(entryName)) {
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					if (log.isLoggable(Level.FINE)) log.fine("delete old attachment file " + oldAF);
+					oldAF.deleteEx(true, attach.get_TrxName());
+				}
+			}
+			attach.setBinaryData(null);
+			attach.setTitle(MAttachment.LIST_IN_ATTACHMENT_FILE);
 		}
 		return true;
 	}
-	
-	private String copyToRemoteStorage(MAttachment attach, String attachmentPathRoot, File entryFile, MStorageProvider prov, String bucketStr) {
-		final String path = entryFile.getAbsolutePath();
-		// if local file - copy to central attachment folder
-		if (log.isLoggable(Level.FINE))
-			log.fine(path + " - " + attachmentPathRoot);
-		if (!Util.isEmpty(path)) {
-			if (log.isLoggable(Level.FINE))
-				log.fine("move file to S3 compatible Storage: " + path);
-			StringBuilder msgfile = new StringBuilder().append(attachmentPathRoot)
-					.append(getAttachmentPathSnippet(attach)).append(entryFile.getName());
-				S3Client s3Client = S3Util.createS3Client(prov);
-				if (S3Util.putObject(s3Client, bucketStr, msgfile.toString(), entryFile)) {
-		
-					String filePathToStore = msgfile.toString();
-					filePathToStore = filePathToStore.replaceFirst(
-							attachmentPathRoot.replaceAll("\\\\", "\\\\\\\\"),
-							attach.ATTACHMENT_FOLDER_PLACEHOLDER);			
-					return filePathToStore;
-				} else {
-					throw new AdempiereException("Error saving S3 object: " + entryFile.getName());
+
+	/**
+	 * Save the list of entries as XML in AD_Attachment.BinaryData (ATTACHMENT_SAVE_LIST_IN_AD_ATTACHMENTFILE=N)
+	 */
+	private boolean saveAsXML(MAttachment attach, MStorageProvider prov, String attachmentPathRoot) {
+		// list of old entries, to preserve the location of files not found
+		NodeList xmlEntries = null;
+		byte[] oldData = (byte[]) attach.get_ValueOld(MAttachment.COLUMNNAME_BinaryData);
+		Object oldTitleObj = attach.get_ValueOld(MAttachment.COLUMNNAME_Title);
+		if (oldData != null && oldData.length > 0 && oldTitleObj != null && MAttachment.XML.equals(oldTitleObj.toString()))
+			xmlEntries = getEntriesFromXML(oldData);
+
+		try {
+			final DocumentBuilder builder = DocumentBuilderFactory.newInstance().newDocumentBuilder();
+			final Document document = builder.newDocument();
+			final Element root = document.createElement("attachments");
+			document.appendChild(root);
+			document.setXmlStandalone(true);
+			for (int i = 0; i < attach.m_items.size(); i++) {
+				MAttachmentEntry item = attach.m_items.get(i);
+				if (log.isLoggable(Level.FINE)) log.fine(item.toString());
+				String itemName = item.getName();
+				if (itemName.startsWith("~") && itemName.endsWith("~")) {
+					itemName = itemName.substring(1, itemName.length()-1);
+					if (xmlEntries != null) {
+						for (int x = 0; x < xmlEntries.getLength(); x++) {
+							final NamedNodeMap attributes = xmlEntries.item(x).getAttributes();
+							final Node fileNode = attributes.getNamedItem("file");
+							final Node nameNode = attributes.getNamedItem("name");
+							if (fileNode != null && nameNode != null && itemName.equals(nameNode.getNodeValue())) {
+								// file was not found but we preserve the old location just in case is temporary
+								final Element entry = document.createElement("entry");
+								entry.setAttribute("name", itemName);
+								entry.setAttribute("file", fileNode.getNodeValue());
+								root.appendChild(entry);
+								break;
+							}
+						}
+					}
+					continue;
 				}
+				String key = storeEntry(attach, prov, attachmentPathRoot, item, itemName);
+				if (key == null)
+					throw new AdempiereException("Attachment file not found: " + itemName);
+				final Element entry = document.createElement("entry");
+				entry.setAttribute("name", attach.getEntryName(i));
+				entry.setAttribute("file", toPathToStore(attach, attachmentPathRoot, key));
+				root.appendChild(entry);
+			}
+
+			final Source source = new DOMSource(document);
+			final ByteArrayOutputStream bos = new ByteArrayOutputStream();
+			final Result result = new StreamResult(bos);
+			final Transformer xformer = TransformerFactory.newInstance().newTransformer();
+			xformer.transform(source, result);
+			if (log.isLoggable(Level.FINE)) log.fine(bos.toString());
+			attach.setBinaryData(bos.toByteArray());
+			attach.setTitle(MAttachment.XML);
+			return true;
+		} catch (AdempiereException e) {
+			throw e;
+		} catch (Exception e) {
+			log.log(Level.SEVERE, "saveLOBData", e);
 		}
-		return null;
+		attach.setBinaryData(null);
+		return false;
+	}
+
+	/**
+	 * Make sure the entry content is stored in the bucket of the provider.<br/>
+	 * An entry already stored in this provider and not changed is not uploaded again.
+	 * @return object key of the entry, or null if the entry has no content
+	 */
+	private String storeEntry(MAttachment attach, MStorageProvider prov, String attachmentPathRoot, MAttachmentEntry entry, String itemName) {
+		S3AttachmentLazyDataSource s3ds = getS3DataSource(entry, prov);
+		if (s3ds != null && !entry.isUpdated()) {
+			if (log.isLoggable(Level.FINE)) log.fine("unchanged, not uploaded: " + s3ds.getKey());
+			return s3ds.getKey();
+		}
+
+		String bucketStr = prov.get_ValueAsString(S3Util.COLUMNNAME_S3Bucket);
+		String key = attachmentPathRoot + getAttachmentPathSnippet(attach) + itemName;
+		boolean ok;
+		long size;
+		if (entry.isUpdated()) {
+			// updated through MAttachment.updateEntry: getFile() could still return the previous content
+			byte[] data = entry.getData();
+			if (data == null)
+				return null;
+			size = data.length;
+			ok = S3Util.putObjectFomBytes(S3Util.getS3Client(prov), bucketStr, key, data, entry.getContentType());
+		} else {
+			File entryFile = entry.getFile();
+			if (entryFile == null)
+				return null;
+			size = entryFile.length();
+			if (log.isLoggable(Level.FINE)) log.fine("move file to S3 compatible Storage: " + entryFile.getAbsolutePath() + " -> " + key);
+			ok = S3Util.putObject(S3Util.getS3Client(prov), bucketStr, key, entryFile, entry.getContentType());
+		}
+		if (!ok)
+			throw new AdempiereException("Error saving S3 object: " + itemName);
+
+		// from now on the entry points to the stored object, so a new save does not upload it again
+		entry.setLazyDataSource(new S3AttachmentLazyDataSource(prov, key, size));
+		entry.setUpdated(false);
+		return key;
 	}
 
 	@Override
-	public boolean delete(MAttachment attach, MStorageProvider provider) {
-		//delete all attachment files and folder
-		while (attach.m_items.size() > 0) {
-			deleteEntry(attach, provider, attach.m_items.size()-1);
+	public boolean delete(MAttachment attach, MStorageProvider prov) {
+		if (attach.m_items == null)
+			return true;
+		String bucketStr = prov.get_ValueAsString(S3Util.COLUMNNAME_S3Bucket);
+		String attachmentPathRoot = getAttachmentPathRoot(prov);
+		// best effort, like the file system provider: a failure leaves an orphan object but must not block the delete
+		for (MAttachmentEntry entry : attach.m_items) {
+			String key = getEntryKey(attach, prov, attachmentPathRoot, entry);
+			if (!S3Util.deleteObject(S3Util.getS3Client(prov), bucketStr, key))
+				log.warning("unable to delete S3 object " + key);
 		}
+		attach.m_items.clear();
 		return true;
 	}
 
 	@Override
 	public boolean deleteEntry(MAttachment attach, MStorageProvider prov, int index) {
-		
-		String attachmentPathRoot = getAttachmentPathRoot(prov);
-		String bucketStr = prov.get_ValueAsString("S3Bucket");
-		
+		String bucketStr = prov.get_ValueAsString(S3Util.COLUMNNAME_S3Bucket);
 		final MAttachmentEntry entry = attach.m_items.get(index);
-		
-		StringBuilder msgfile = new StringBuilder(attachmentPathRoot)
-				.append(getAttachmentPathSnippet(attach))
-				.append(entry.getName());
-		try {
-			S3Client s3Client = S3Util.createS3Client(prov);
-			if (S3Util.deleteObject(s3Client, bucketStr, msgfile.toString())) {
-				attach.m_items.remove(index);
-				if (attach.get_ID() > 0) // the attachment has not been deleted
-					attach.saveEx(); // must save here as the operation cannot be rolled back on filesystem
-				if (log.isLoggable(Level.CONFIG)) log.config("Index=" + index + " - NewSize=" + attach.m_items.size());
-				return true;
-			} else {
-				throw new AdempiereException("Error deleting S3 object: " + entry.getName());
-			}
-
-		} catch (Exception e) {
-			log.log(Level.SEVERE, "Error", e);
+		String key = getEntryKey(attach, prov, getAttachmentPathRoot(prov), entry);
+		if (!S3Util.deleteObject(S3Util.getS3Client(prov), bucketStr, key)) {
+			log.severe("Error deleting S3 object: " + key);
+			return false;
 		}
-		return false;
+		attach.m_items.remove(index);
+		if (attach.get_ID() > 0) // the attachment has not been deleted
+			attach.saveEx(); // must save here as the operation cannot be rolled back on the bucket
+		if (log.isLoggable(Level.CONFIG)) log.config("Index=" + index + " - NewSize=" + attach.m_items.size());
+		return true;
+	}
+
+	/**
+	 * Presigned URL for direct download of the entry from the bucket (IDEMPIERE-7054)
+	 */
+	@Override
+	public String getPresignedURL(MAttachment attachment, MStorageProvider prov, int entryIndex, long expiresInSeconds) {
+		MAttachmentEntry entry = attachment.getEntry(entryIndex);
+		if (entry == null)
+			return null;
+		String name = entry.getName();
+		if (name.startsWith("~") && name.endsWith("~"))
+			return null; // file not found in the bucket
+		String key = getEntryKey(attachment, prov, getAttachmentPathRoot(prov), entry);
+		return S3Util.presignGetObject(prov, key, name, expiresInSeconds);
+	}
+
+	/**
+	 * @return the S3 data source of the entry if it points to an object of this provider, otherwise null
+	 */
+	private S3AttachmentLazyDataSource getS3DataSource(MAttachmentEntry entry, MStorageProvider prov) {
+		IAttachmentLazyDataSource ds = entry.getLazyDataSource();
+		if (ds instanceof S3AttachmentLazyDataSource && ((S3AttachmentLazyDataSource) ds).isFrom(prov))
+			return (S3AttachmentLazyDataSource) ds;
+		return null;
+	}
+
+	/**
+	 * Object key of the entry: the key it was loaded from, or the default location of the record
+	 */
+	private String getEntryKey(MAttachment attach, MStorageProvider prov, String attachmentPathRoot, MAttachmentEntry entry) {
+		S3AttachmentLazyDataSource s3ds = getS3DataSource(entry, prov);
+		if (s3ds != null)
+			return s3ds.getKey();
+		String name = entry.getName();
+		if (name.startsWith("~") && name.endsWith("~"))
+			name = name.substring(1, name.length() - 1);
+		return attachmentPathRoot + getAttachmentPathSnippet(attach) + name;
+	}
+
+	/** Stored path (with placeholder) to object key */
+	private String toKey(MAttachment attach, String attachmentPathRoot, String filePath) {
+		if (Util.isEmpty(filePath))
+			return null;
+		return filePath.replace(attach.ATTACHMENT_FOLDER_PLACEHOLDER, attachmentPathRoot);
+	}
+
+	/** Object key to stored path (with placeholder) */
+	private String toPathToStore(MAttachment attach, String attachmentPathRoot, String key) {
+		if (key.startsWith(attachmentPathRoot))
+			return attach.ATTACHMENT_FOLDER_PLACEHOLDER + key.substring(attachmentPathRoot.length());
+		return key;
 	}
 
 	/**
 	 * Get the entries from the XML
-	 * 
+	 *
 	 * @param data
 	 * @return
 	 */
@@ -365,41 +384,36 @@ public class AttachmentS3Compatible implements IAttachmentStore {
 			final Document document = builder.parse(new ByteArrayInputStream(data));
 			entries = document.getElementsByTagName("entry");
 		} catch (SAXException sxe) {
-			// Error generated during parsing)
 			Exception x = sxe;
 			if (sxe.getException() != null)
 				x = sxe.getException();
-			x.printStackTrace();
-			log.severe(x.getMessage());
-
-		} catch (ParserConfigurationException pce) {
-			// Parser with specified options can't be built
-			pce.printStackTrace();
-			log.severe(pce.getMessage());
-
-		} catch (IOException ioe) {
-			// I/O error
-			ioe.printStackTrace();
-			log.severe(ioe.getMessage());
+			log.log(Level.SEVERE, x.getMessage(), x);
+		} catch (ParserConfigurationException | IOException e) {
+			log.log(Level.SEVERE, e.getMessage(), e);
 		}
 		return entries;
 	}
 
 	/**
-	 * Returns a path snippet, containing client, org, table and record id.
-	 * 
+	 * Returns a path snippet, containing client, org, table and record id
+	 * (record UUID for records without numeric id, as the file system provider does).
+	 *
 	 * @return String
 	 */
 	private String getAttachmentPathSnippet(MAttachment attach) {
 		StringBuilder pathSnippet = new StringBuilder().append(attach.getAD_Client_ID()).append("/")
-				.append(attach.getAD_Org_ID()).append("/").append(attach.getAD_Table_ID()).append("/")
-				.append(attach.getRecord_ID()).append("/");
+				.append(attach.getAD_Org_ID()).append("/").append(attach.getAD_Table_ID()).append("/");
+		if (attach.getRecord_ID() > 0)
+			pathSnippet.append(attach.getRecord_ID());
+		else
+			pathSnippet.append(attach.getRecord_UU());
+		pathSnippet.append("/");
 		return pathSnippet.toString();
 	}
 
 	/**
 	 * Returns the path root
-	 * 
+	 *
 	 * @return String
 	 */
 	private String getAttachmentPathRoot(MStorageProvider prov) {
@@ -408,9 +422,10 @@ public class AttachmentS3Compatible implements IAttachmentStore {
 			attachmentPathRoot = "";
 		if (attachmentPathRoot.startsWith("/"))
 			attachmentPathRoot = attachmentPathRoot.replaceFirst("/", "");
+		// keep "/" for an empty folder: existing objects were stored with this root
 		if (!attachmentPathRoot.endsWith("/"))
 			attachmentPathRoot = attachmentPathRoot + "/";
 		return attachmentPathRoot;
 	}
-	
+
 }
