@@ -85,11 +85,8 @@ public class ArchiveS3Compatible implements IArchiveStore {
 				if (log.isLoggable(Level.FINE)) log.fine("filePath: " + filePath);
 				if(filePath!=null){
 					filePath = filePath.replaceFirst(ARCHIVE_FOLDER_PLACEHOLDER, archivePathRoot.replaceAll("\\\\","\\\\\\\\"));
-					S3Client s3Client = S3Util.createS3Client(prov);
-					if (S3Util.exists(s3Client, bucketStr, filePath)) {
-						byte[] dataEntry = S3Util.getObject(s3Client, bucketStr, filePath);
-						return dataEntry;
-					}
+					// single GET: returns null when the object does not exist (no HEAD round trip)
+					return S3Util.getObject(S3Util.getS3Client(prov), bucketStr, filePath);
 				}
 		} catch (SAXException sxe) {
 			// Error generated during parsing)
@@ -141,7 +138,7 @@ public class ArchiveS3Compatible implements IArchiveStore {
 			}
 
 			StringBuilder msgfile = new StringBuilder().append(archivePathRoot).append(archive.getArchivePathSnippet()).append(archive.get_ID()).append(".pdf");
-			S3Client s3Client = S3Util.createS3Client(prov);
+			S3Client s3Client = S3Util.getS3Client(prov);
 			if (!S3Util.putObjectFomBytes(s3Client, bucketStr, msgfile.toString(), inflatedData)) {
 				log.log(Level.SEVERE, "Error on save object | " + msgfile.toString());
 				throw new AdempiereException("Error saving S3 object: " + archive.getName());
@@ -196,7 +193,7 @@ public class ArchiveS3Compatible implements IArchiveStore {
 				.append(archive.getArchivePathSnippet()).append(archive.getAD_Archive_ID()).append(".pdf");
 		
 		try {
-			S3Client s3Client = S3Util.createS3Client(prov);
+			S3Client s3Client = S3Util.getS3Client(prov);
 			if (S3Util.deleteObject(s3Client, bucketStr, msgfile.toString()))
 				return true;
 			else {
@@ -207,6 +204,35 @@ public class ArchiveS3Compatible implements IArchiveStore {
 			log.log(Level.SEVERE, "Error", e);
 		}
 		return false;
+	}
+
+	/**
+	 * Presigned URL for direct download of the archive from the bucket (IDEMPIERE-7036)
+	 */
+	@Override
+	public String getPresignedURL(MArchive archive, MStorageProvider prov, long expiresInSeconds) {
+		byte[] data = archive.getByteData();
+		if (data == null || data.length == 0)
+			return null;
+		try {
+			DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+			factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+			final Document document = factory.newDocumentBuilder().parse(new ByteArrayInputStream(data));
+			final NodeList entries = document.getElementsByTagName("entry");
+			if (entries.getLength() != 1)
+				return null;
+			final Node fileNode = entries.item(0).getAttributes().getNamedItem("file");
+			if (fileNode == null || fileNode.getNodeValue() == null)
+				return null;
+			String key = fileNode.getNodeValue().replace(ARCHIVE_FOLDER_PLACEHOLDER, getArchivePathRoot(prov));
+			String fileName = archive.getName() != null ? archive.getName() : String.valueOf(archive.getAD_Archive_ID());
+			if (!fileName.toLowerCase().endsWith(".pdf"))
+				fileName = fileName + ".pdf";
+			return S3Util.presignGetObject(prov, key, fileName, expiresInSeconds);
+		} catch (Exception e) {
+			log.log(Level.SEVERE, "Error generating presigned URL for archive " + archive.getAD_Archive_ID(), e);
+		}
+		return null;
 	}
 
 	@Override
